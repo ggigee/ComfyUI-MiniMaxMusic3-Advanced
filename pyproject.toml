@@ -1,11 +1,11 @@
 [project]
 name = "comfyui-minimax-music3-advanced"
-version = "0.1.0"
+version = "0.2.0"
 description = "Separate semantic and acoustic sampling controls for MiniMax Music 3 in ComfyUI"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
-authors = [{ name = "ggigee" }]
+authors = [{ name = "threegee409" }]
 keywords = ["comfyui", "minimax", "music", "audio", "sampling"]
 classifiers = [
     "License :: OSI Approved :: MIT License",
@@ -16,10 +16,10 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Repository = "https://github.com/ggigee/ComfyUI-MiniMaxMusic3-Advanced"
-Documentation = "https://github.com/ggigee/ComfyUI-MiniMaxMusic3-Advanced#readme"
-"Bug Tracker" = "https://github.com/ggigee/ComfyUI-MiniMaxMusic3-Advanced/issues"
+Repository = "https://github.com/threegee409/ComfyUI-MiniMaxMusic3-Advanced"
+Documentation = "https://github.com/threegee409/ComfyUI-MiniMaxMusic3-Advanced#readme"
+"Bug Tracker" = "https://github.com/threegee409/ComfyUI-MiniMaxMusic3-Advanced/issues"
 
 [tool.comfy]
-PublisherId = "ggigee"
+PublisherId = "threegee409"
 DisplayName = "MiniMax Music 3 Advanced"

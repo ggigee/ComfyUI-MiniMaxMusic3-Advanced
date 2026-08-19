@@ -4,7 +4,6 @@ import types
 
 import torch
 
-from comfy.cli_args import args
 from comfy_api.latest import ComfyExtension, io
 
 try:
@@ -34,16 +33,12 @@ def _sample_logits(logits, top_k, temperature, top_p, generator):
     if torch.is_tensor(temperature) or temperature != 1.0:
         values = values / temperature
     probabilities = torch.nan_to_num(torch.softmax(values, dim=-1), nan=0.0)
-    if torch.is_tensor(top_p):
-        sorted_probabilities, sorted_indices = probabilities.sort(dim=-1, descending=True)
-        cumulative_probabilities = sorted_probabilities.cumsum(dim=-1)
-        sorted_remove = (cumulative_probabilities - sorted_probabilities >= top_p) & (top_p < 1.0)
-        remove = torch.zeros_like(sorted_remove).scatter_(-1, sorted_indices, sorted_remove)
-        probabilities = probabilities.masked_fill(remove, 0.0)
-    elif top_p < 1.0:
+    if torch.is_tensor(top_p) or top_p < 1.0:
         sorted_probabilities, sorted_indices = probabilities.sort(dim=-1, descending=True)
         cumulative_probabilities = sorted_probabilities.cumsum(dim=-1)
         sorted_remove = cumulative_probabilities - sorted_probabilities >= top_p
+        if torch.is_tensor(top_p):
+            sorted_remove = sorted_remove & (top_p < 1.0)
         remove = torch.zeros_like(sorted_remove).scatter_(-1, sorted_indices, sorted_remove)
         probabilities = probabilities.masked_fill(remove, 0.0)
     probabilities = probabilities / probabilities.sum(dim=-1, keepdim=True).clamp_min(1e-12)
@@ -69,37 +64,31 @@ def _make_sample_c0(temperature, top_p):
     return sample_c0
 
 
-def _make_depth_codes(acoustic_top_k, acoustic_temperature, acoustic_top_p, use_graph_state):
-    def depth_codes(self, hidden, c0, c0_embed, generator, execution_dtype, cfg_scale, top_k):
-        decoder = self.model.audio_decoder
-        sequence = [decoder.projection(hidden).unsqueeze(1)]
-        sequence.append(decoder.projection(c0_embed).unsqueeze(1))
-        codes = [c0]
-        hidden_parts = []
-        if use_graph_state:
-            sampling = getattr(self, _GRAPH_STATE_ATTRIBUTE)
-        else:
-            sampling = (acoustic_top_k, acoustic_temperature, acoustic_top_p)
-        for index in range(1, self.num_codebooks):
-            out = decoder(torch.cat(sequence, dim=1))[:, -1]
-            hidden_parts.append(out[:1].detach())
-            logits = decoder.audio_heads[index - 1](out)
-            conditioned = logits[:1].float()
-            unconditioned = logits[1:2].float()
-            code = _sample_logits(
-                unconditioned + (conditioned - unconditioned) * cfg_scale,
-                sampling[0], sampling[1], sampling[2], generator,
-            ).repeat(2)
-            codes.append(code)
-            if index < self.num_codebooks - 1:
-                embedding = self.model.audio_extra_embedding(
-                    code + (index - 1) * self.audio_vocab_size,
-                    out_dtype=execution_dtype,
-                )
-                sequence.append(decoder.projection(embedding).unsqueeze(1))
-        return torch.stack(codes, dim=1), torch.cat(hidden_parts, dim=-1)
-
-    return depth_codes
+def _depth_codes(self, hidden, c0, c0_embed, generator, execution_dtype, cfg_scale, top_k):
+    decoder = self.model.audio_decoder
+    sequence = [decoder.projection(hidden).unsqueeze(1)]
+    sequence.append(decoder.projection(c0_embed).unsqueeze(1))
+    codes = [c0]
+    hidden_parts = []
+    sampling = getattr(self, _GRAPH_STATE_ATTRIBUTE)
+    for index in range(1, self.num_codebooks):
+        out = decoder(torch.cat(sequence, dim=1))[:, -1]
+        hidden_parts.append(out[:1].detach())
+        logits = decoder.audio_heads[index - 1](out)
+        conditioned = logits[:1].float()
+        unconditioned = logits[1:2].float()
+        code = _sample_logits(
+            unconditioned + (conditioned - unconditioned) * cfg_scale,
+            sampling[0], sampling[1], sampling[2], generator,
+        ).repeat(2)
+        codes.append(code)
+        if index < self.num_codebooks - 1:
+            embedding = self.model.audio_extra_embedding(
+                code + (index - 1) * self.audio_vocab_size,
+                out_dtype=execution_dtype,
+            )
+            sequence.append(decoder.projection(embedding).unsqueeze(1))
+    return torch.stack(codes, dim=1), torch.cat(hidden_parts, dim=-1)
 
 
 def _graph_state(model, device):
@@ -115,33 +104,25 @@ def _graph_state(model, device):
     return state
 
 
-def _set_graph_state(state, top_k, temperature, top_p):
-    state[0].fill_(min(ACOUSTIC_VOCAB_SIZE, ACOUSTIC_VOCAB_SIZE if top_k == 0 else top_k))
+def _set_graph_state(state, top_k, temperature, top_p, vocab_size):
+    state[0].fill_(min(vocab_size, vocab_size if top_k == 0 else top_k))
     state[1].fill_(temperature)
     state[2].fill_(top_p)
 
 
-def _make_generate(original_generate, acoustic_sampling, disable_cuda_graphs):
+def _make_generate(original_generate, acoustic_sampling, vocab_size):
     def generate(self, input_ids, seed, max_audio_frames, device, cfg_scale=CFG_SCALE, top_k=CFG_TOP_K):
-        state = None
-        previous_disable_cuda_graphs = args.disable_cuda_graphs
-        if disable_cuda_graphs:
-            args.disable_cuda_graphs = True
-        else:
-            state = _graph_state(self, device)
-            _set_graph_state(state, *acoustic_sampling)
+        state = _graph_state(self, device)
+        _set_graph_state(state, *acoustic_sampling, vocab_size)
         try:
             return original_generate(input_ids, seed, max_audio_frames, device, cfg_scale, top_k)
         finally:
-            if state is not None:
-                _set_graph_state(state, top_k, 1.0, 1.0)
-            if disable_cuda_graphs:
-                args.disable_cuda_graphs = previous_disable_cuda_graphs
+            _set_graph_state(state, top_k, 1.0, 1.0, vocab_size)
 
     return generate
 
 
-def _patch_clip(clip, temperature, top_p, acoustic_top_k, acoustic_temperature, acoustic_top_p, disable_cuda_graphs):
+def _patch_clip(clip, temperature, top_p, acoustic_top_k, acoustic_temperature, acoustic_top_p):
     clip = clip.clone()
     model = clip.cond_stage_model
     patcher = clip.patcher
@@ -153,25 +134,22 @@ def _patch_clip(clip, temperature, top_p, acoustic_top_k, acoustic_temperature, 
         raise RuntimeError(f"MiniMax Music 3 model method is already patched: {', '.join(conflicts)}")
 
     acoustic_sampling = (int(acoustic_top_k), float(acoustic_temperature), float(acoustic_top_p))
+    vocab_size = int(getattr(model, "audio_vocab_size", ACOUSTIC_VOCAB_SIZE))
     original_generate = patcher.get_model_object("generate")
     patcher.add_object_patch("_sample_c0", types.MethodType(_make_sample_c0(float(temperature), float(top_p)), model))
+    patcher.add_object_patch("_depth_codes", types.MethodType(_depth_codes, model))
     patcher.add_object_patch(
-        "_depth_codes",
-        types.MethodType(_make_depth_codes(*acoustic_sampling, use_graph_state=not disable_cuda_graphs), model),
-    )
-    patcher.add_object_patch(
-        "generate",
-        types.MethodType(_make_generate(original_generate, acoustic_sampling, disable_cuda_graphs), model),
+        "generate", types.MethodType(_make_generate(original_generate, acoustic_sampling, vocab_size), model)
     )
     return clip
 
 
-def _define_schema(node_id, display_name, description):
+def _define_schema():
     return io.Schema(
-        node_id=node_id,
-        display_name=display_name,
+        node_id="MiniMaxMusic3TextEncodeSamplingCUDA",
+        display_name="MiniMax Music3 Text Encode (Advanced Sampling)",
         category="model/conditioning/minimax music",
-        description=description,
+        description="MiniMax Music3 text encoding with independent top-k, temperature, and top-p controls for the semantic and acoustic codebooks.",
         inputs=[
             io.Clip.Input("clip"),
             io.String.Input("caption", multiline=True, dynamic_prompts=True),
@@ -191,10 +169,8 @@ def _define_schema(node_id, display_name, description):
 
 
 def _execute(clip, caption, lyrics, seed, max_duration, cfg_scale, top_k, temperature, top_p,
-             acoustic_top_k, acoustic_temperature, acoustic_top_p, disable_cuda_graphs):
-    clip = _patch_clip(
-        clip, temperature, top_p, acoustic_top_k, acoustic_temperature, acoustic_top_p, disable_cuda_graphs
-    )
+             acoustic_top_k, acoustic_temperature, acoustic_top_p):
+    clip = _patch_clip(clip, temperature, top_p, acoustic_top_k, acoustic_temperature, acoustic_top_p)
     max_audio_frames = min(MAX_AUDIO_FRAMES, max(1, round(max_duration * AUDIO_FRAMES_PER_SECOND)))
     effective_top_k = C0_VOCAB_SIZE + 1 if top_k == 0 else top_k
     tokens = clip.tokenize(
@@ -214,38 +190,18 @@ def _execute(clip, caption, lyrics, seed, max_duration, cfg_scale, top_k, temper
     return io.NodeOutput(conditioning, conditioning[0][0].shape[1] / AUDIO_FRAMES_PER_SECOND)
 
 
-class MiniMaxMusic3TextEncodeSamplingCompatibility(io.ComfyNode):
-    @classmethod
-    def define_schema(cls):
-        return _define_schema(
-            "MiniMaxMusic3TextEncodeSamplingCompatibility",
-            "MiniMax Music3 Text Encode (Sampling, Compatibility)",
-            "MiniMax Music3 sampling controls with CUDA graphs disabled.",
-        )
-
-    @classmethod
-    def execute(cls, clip, caption, lyrics, seed, max_duration, cfg_scale, top_k, temperature, top_p,
-                acoustic_top_k=CFG_TOP_K, acoustic_temperature=1.0, acoustic_top_p=1.0):
-        return _execute(clip, caption, lyrics, seed, max_duration, cfg_scale, top_k, temperature, top_p,
-                        acoustic_top_k, acoustic_temperature, acoustic_top_p, True)
-
-
 class MiniMaxMusic3TextEncodeSamplingCUDA(io.ComfyNode):
     @classmethod
     def define_schema(cls):
-        return _define_schema(
-            "MiniMaxMusic3TextEncodeSamplingCUDA",
-            "MiniMax Music3 Text Encode (Sampling, CUDA Graphs)",
-            "MiniMax Music3 sampling controls that preserve CUDA graph replay.",
-        )
+        return _define_schema()
 
     @classmethod
     def execute(cls, clip, caption, lyrics, seed, max_duration, cfg_scale, top_k, temperature, top_p,
                 acoustic_top_k=CFG_TOP_K, acoustic_temperature=1.0, acoustic_top_p=1.0):
         return _execute(clip, caption, lyrics, seed, max_duration, cfg_scale, top_k, temperature, top_p,
-                        acoustic_top_k, acoustic_temperature, acoustic_top_p, False)
+                        acoustic_top_k, acoustic_temperature, acoustic_top_p)
 
 
 class MiniMaxMusic3AdvancedExtension(ComfyExtension):
     async def get_node_list(self):
-        return [MiniMaxMusic3TextEncodeSamplingCompatibility, MiniMaxMusic3TextEncodeSamplingCUDA]
+        return [MiniMaxMusic3TextEncodeSamplingCUDA]

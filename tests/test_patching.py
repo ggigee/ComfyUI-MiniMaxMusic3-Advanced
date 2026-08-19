@@ -1,6 +1,5 @@
 import asyncio
 import unittest
-from unittest import mock
 
 from load_package import load_package
 
@@ -9,9 +8,10 @@ package, advanced = load_package()
 
 
 class FakeModel:
-    def __init__(self, generate):
+    def __init__(self, generate, audio_vocab_size=1024):
         self.model = object()
         self.generate = generate.__get__(self, type(self))
+        self.audio_vocab_size = audio_vocab_size
 
     def _sample_c0(self, *args):
         raise AssertionError("native sample should be patched")
@@ -54,7 +54,7 @@ class PatchingTests(unittest.TestCase):
         native_sampler = advanced._ar.sample_topk
         native_generate = advanced._ar.MiniMaxMusic3AR.generate
 
-        patched = advanced._patch_clip(clip, 0.8, 0.9, 40, 1.2, 0.95, False)
+        patched = advanced._patch_clip(clip, 0.8, 0.9, 40, 1.2, 0.95)
 
         self.assertIsNot(patched, clip)
         self.assertEqual(set(patched.patcher.object_patches), {"_sample_c0", "_depth_codes", "generate"})
@@ -70,7 +70,7 @@ class PatchingTests(unittest.TestCase):
             raise RuntimeError("generation failed")
 
         model = FakeModel(generate)
-        patched = advanced._patch_clip(FakeClip(model), 1.0, 1.0, 17, 0.7, 0.8, False)
+        patched = advanced._patch_clip(FakeClip(model), 1.0, 1.0, 17, 0.7, 0.8)
         generate_patch = patched.patcher.object_patches["generate"]
 
         with self.assertRaisesRegex(RuntimeError, "generation failed"):
@@ -79,22 +79,20 @@ class PatchingTests(unittest.TestCase):
         state = getattr(model, advanced._GRAPH_STATE_ATTRIBUTE)
         self.assertEqual(tuple(value.item() for value in state), (23, 1.0, 1.0))
 
-    def test_compatibility_restores_cuda_graph_setting(self):
-        seen = []
-
+    def test_graph_state_clamps_to_model_vocab_size(self):
         def generate(self, input_ids, seed, max_audio_frames, device, cfg_scale, top_k):
-            seen.append(advanced.args.disable_cuda_graphs)
-            raise RuntimeError("generation failed")
+            state = getattr(self, advanced._GRAPH_STATE_ATTRIBUTE)
+            return tuple(value.item() for value in state)
 
-        model = FakeModel(generate)
-        patched = advanced._patch_clip(FakeClip(model), 1.0, 1.0, 50, 1.0, 1.0, True)
+        model = FakeModel(generate, audio_vocab_size=8)
+        patched = advanced._patch_clip(FakeClip(model), 1.0, 1.0, 50, 1.0, 1.0)
+        generate_patch = patched.patcher.object_patches["generate"]
 
-        with mock.patch.object(advanced.args, "disable_cuda_graphs", False):
-            with self.assertRaisesRegex(RuntimeError, "generation failed"):
-                patched.patcher.object_patches["generate"](None, 1, 20, "cpu", 1.5, 50)
-            self.assertFalse(advanced.args.disable_cuda_graphs)
+        top_k, temperature, top_p = generate_patch(None, 1, 20, "cpu", 1.5, 23)
+        self.assertEqual(top_k, 8)
 
-        self.assertEqual(seen, [True])
+        state = getattr(model, advanced._GRAPH_STATE_ATTRIBUTE)
+        self.assertEqual(state[0].item(), min(8, 23))
 
     def test_patch_conflict_is_actionable(self):
         def generate(self, *args):
@@ -104,7 +102,7 @@ class PatchingTests(unittest.TestCase):
         patcher = FakePatcher(model, {"_depth_codes": object()})
 
         with self.assertRaisesRegex(RuntimeError, "already patched: _depth_codes"):
-            advanced._patch_clip(FakeClip(model, patcher), 1.0, 1.0, 50, 1.0, 1.0, False)
+            advanced._patch_clip(FakeClip(model, patcher), 1.0, 1.0, 50, 1.0, 1.0)
 
     def test_entrypoint_and_schema_contract(self):
         extension = asyncio.run(package.comfy_entrypoint())
@@ -113,7 +111,7 @@ class PatchingTests(unittest.TestCase):
 
         self.assertEqual(
             [schema.node_id for schema in schemas],
-            ["MiniMaxMusic3TextEncodeSamplingCompatibility", "MiniMaxMusic3TextEncodeSamplingCUDA"],
+            ["MiniMaxMusic3TextEncodeSamplingCUDA"],
         )
         self.assertTrue(all(len(schema.inputs) == 12 for schema in schemas))
         self.assertTrue(all(len(schema.outputs) == 2 for schema in schemas))

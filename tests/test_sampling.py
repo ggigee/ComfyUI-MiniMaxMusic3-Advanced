@@ -89,7 +89,7 @@ class SamplingTests(unittest.TestCase):
 
         self.assertEqual(calls, [(31, 0.65, 0.87)])
 
-    def test_acoustic_sampler_uses_acoustic_controls(self):
+    def test_acoustic_sampler_uses_graph_state(self):
         calls = []
 
         class Decoder:
@@ -111,14 +111,16 @@ class SamplingTests(unittest.TestCase):
             num_codebooks = 2
             audio_vocab_size = 2
 
+        model = Model()
+        setattr(model, advanced._GRAPH_STATE_ATTRIBUTE, (19, 1.25, 0.91))
+
         def sample(logits, top_k, temperature, top_p, generator):
             calls.append((top_k, temperature, top_p))
             return torch.tensor([1])
 
-        depth_codes = advanced._make_depth_codes(19, 1.25, 0.91, False)
         with mock.patch.object(advanced, "_sample_logits", sample):
-            depth_codes(
-                Model(),
+            advanced._depth_codes(
+                model,
                 torch.ones((2, 2)),
                 torch.tensor([0, 0]),
                 torch.ones((2, 2)),
