@@ -180,7 +180,7 @@ def _define_schema():
             io.Float.Input("acoustic_top_p", default=1.0, min=0.01, max=1.0, step=0.01, round=0.01, tooltip="Keeps acoustic c1-c7 tokens up to this probability. 1.0 = off."),
             io.Boolean.Input(
                 "fixed_kv_cache",
-                default=True,
+                default=False,
                 tooltip="Allocate the AR KV cache at the model's max capacity (9000 frames) regardless of max_duration, "
                         "so results stay identical when only max_duration changes. Disable to allocate only what "
                         "max_duration needs, which saves VRAM but makes results duration-dependent even at a fixed seed.",
@@ -219,7 +219,7 @@ class MiniMaxMusic3TextEncodeSamplingCUDA(io.ComfyNode):
 
     @classmethod
     def execute(cls, clip, caption, lyrics, seed, max_duration, cfg_scale, top_k, temperature, top_p,
-                acoustic_top_k=CFG_TOP_K, acoustic_temperature=1.0, acoustic_top_p=1.0, fixed_kv_cache=True):
+                acoustic_top_k=CFG_TOP_K, acoustic_temperature=1.0, acoustic_top_p=1.0, fixed_kv_cache=False):
         return _execute(clip, caption, lyrics, seed, max_duration, cfg_scale, top_k, temperature, top_p,
                         acoustic_top_k, acoustic_temperature, acoustic_top_p, fixed_kv_cache)
 

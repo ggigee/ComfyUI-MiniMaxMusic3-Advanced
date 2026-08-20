@@ -43,7 +43,7 @@ generated duration in seconds.
 | `acoustic_top_k` | 50 | Acoustic c1-c7 candidate limit; 0 disables the limit |
 | `acoustic_temperature` | 1.0 | Acoustic c1-c7 temperature |
 | `acoustic_top_p` | 1.0 | Acoustic c1-c7 nucleus threshold |
-| `fixed_kv_cache` | `True` | See [Duration-independent generation](#duration-independent-generation) below |
+| `fixed_kv_cache` | `False` | See [Duration-independent generation](#duration-independent-generation) below |
 
 Suggested starting points:
 
@@ -78,18 +78,18 @@ structure for the rest of the generation — so the same seed and prompt can
 produce a different song just because you changed `max_duration`, even though
 nothing about the seed or sampling settings changed.
 
-`fixed_kv_cache` (default `True`) works around this by always allocating the
-KV cache at the model's maximum capacity (9000 frames / 360s), independent of
-`max_duration`. Generation still stops at your requested duration; only the
-cache allocation is decoupled from it. With this on, the same seed and prompt
-produce the same song structure regardless of `max_duration`, matching the
-behavior of running the model outside ComfyUI.
+`fixed_kv_cache` works around this by always allocating the KV cache at the
+model's maximum capacity (9000 frames / 360s), independent of `max_duration`.
+Generation still stops at your requested duration; only the cache allocation
+is decoupled from it. With this on, the same seed and prompt produce the same
+song structure regardless of `max_duration`, matching the behavior of running
+the model outside ComfyUI.
 
-The tradeoff is VRAM: the KV cache scales at roughly 7 MB per second of
-`max_duration`, so a difference between e.g. 30s and the full 360s is on the
-order of 2-2.5 GB. Disable `fixed_kv_cache` to allocate only what
-`max_duration` needs and reclaim that VRAM, at the cost of results becoming
-duration-dependent again.
+It defaults to `False` to match the stock node's VRAM-saving behavior: the KV
+cache scales at roughly 7 MB per second of `max_duration`, so a difference
+between e.g. 30s and the full 360s is on the order of 2-2.5 GB. Enable
+`fixed_kv_cache` if you need results to stay identical when only
+`max_duration` changes, at the cost of always paying the full cache VRAM.
 
 ## Compatibility notes
 
