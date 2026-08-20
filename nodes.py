@@ -91,6 +91,15 @@ def _depth_codes(self, hidden, c0, c0_embed, generator, execution_dtype, cfg_sca
     return torch.stack(codes, dim=1), torch.cat(hidden_parts, dim=-1)
 
 
+def _make_init_kv_cache(original_init_kv_cache, kv_state):
+    def init_kv_cache(batch, capacity, device, dtype):
+        if kv_state["fixed"]:
+            capacity = capacity - kv_state["decode_limit"] + MAX_AUDIO_FRAMES
+        return original_init_kv_cache(batch, capacity, device, dtype)
+
+    return init_kv_cache
+
+
 def _graph_state(model, device):
     device = torch.device(device)
     state = getattr(model, _GRAPH_STATE_ATTRIBUTE, None)
@@ -110,10 +119,11 @@ def _set_graph_state(state, top_k, temperature, top_p, vocab_size):
     state[2].fill_(top_p)
 
 
-def _make_generate(original_generate, acoustic_sampling, vocab_size):
+def _make_generate(original_generate, acoustic_sampling, vocab_size, kv_state):
     def generate(self, input_ids, seed, max_audio_frames, device, cfg_scale=CFG_SCALE, top_k=CFG_TOP_K):
         state = _graph_state(self, device)
         _set_graph_state(state, *acoustic_sampling, vocab_size)
+        kv_state["decode_limit"] = min(int(max_audio_frames), MAX_AUDIO_FRAMES)
         try:
             return original_generate(input_ids, seed, max_audio_frames, device, cfg_scale, top_k)
         finally:
@@ -122,24 +132,29 @@ def _make_generate(original_generate, acoustic_sampling, vocab_size):
     return generate
 
 
-def _patch_clip(clip, temperature, top_p, acoustic_top_k, acoustic_temperature, acoustic_top_p):
+def _patch_clip(clip, temperature, top_p, acoustic_top_k, acoustic_temperature, acoustic_top_p, fixed_kv_cache):
     clip = clip.clone()
     model = clip.cond_stage_model
     patcher = clip.patcher
     required = ("generate", "_sample_c0", "_depth_codes")
-    if not all(hasattr(model, name) for name in required) or not hasattr(model, "model"):
+    if not all(hasattr(model, name) for name in required) or not hasattr(model, "model") \
+            or not hasattr(model.model, "init_kv_cache"):
         raise ValueError("The connected CLIP is not a native MiniMax Music 3 text encoder.")
-    conflicts = [name for name in required if name in patcher.object_patches]
+    patched_names = (*required, "model.init_kv_cache")
+    conflicts = [name for name in patched_names if name in patcher.object_patches]
     if conflicts:
         raise RuntimeError(f"MiniMax Music 3 model method is already patched: {', '.join(conflicts)}")
 
     acoustic_sampling = (int(acoustic_top_k), float(acoustic_temperature), float(acoustic_top_p))
     vocab_size = int(getattr(model, "audio_vocab_size", ACOUSTIC_VOCAB_SIZE))
+    kv_state = {"decode_limit": 0, "fixed": bool(fixed_kv_cache)}
     original_generate = patcher.get_model_object("generate")
+    original_init_kv_cache = patcher.get_model_object("model.init_kv_cache")
     patcher.add_object_patch("_sample_c0", types.MethodType(_make_sample_c0(float(temperature), float(top_p)), model))
     patcher.add_object_patch("_depth_codes", types.MethodType(_depth_codes, model))
+    patcher.add_object_patch("model.init_kv_cache", _make_init_kv_cache(original_init_kv_cache, kv_state))
     patcher.add_object_patch(
-        "generate", types.MethodType(_make_generate(original_generate, acoustic_sampling, vocab_size), model)
+        "generate", types.MethodType(_make_generate(original_generate, acoustic_sampling, vocab_size, kv_state), model)
     )
     return clip
 
@@ -163,14 +178,21 @@ def _define_schema():
             io.Int.Input("acoustic_top_k", default=CFG_TOP_K, min=0, max=ACOUSTIC_VOCAB_SIZE, tooltip="Limits acoustic c1-c7 sampling to the top K tokens. 0 = off."),
             io.Float.Input("acoustic_temperature", default=1.0, min=0.05, max=10.0, step=0.05, round=0.01, tooltip="Controls acoustic c1-c7 randomness. 1.0 = off; lower is sharper, higher is more varied."),
             io.Float.Input("acoustic_top_p", default=1.0, min=0.01, max=1.0, step=0.01, round=0.01, tooltip="Keeps acoustic c1-c7 tokens up to this probability. 1.0 = off."),
+            io.Boolean.Input(
+                "fixed_kv_cache",
+                default=True,
+                tooltip="Allocate the AR KV cache at the model's max capacity (9000 frames) regardless of max_duration, "
+                        "so results stay identical when only max_duration changes. Disable to allocate only what "
+                        "max_duration needs, which saves VRAM but makes results duration-dependent even at a fixed seed.",
+            ),
         ],
         outputs=[io.Conditioning.Output(), io.Float.Output(display_name="seconds")],
     )
 
 
 def _execute(clip, caption, lyrics, seed, max_duration, cfg_scale, top_k, temperature, top_p,
-             acoustic_top_k, acoustic_temperature, acoustic_top_p):
-    clip = _patch_clip(clip, temperature, top_p, acoustic_top_k, acoustic_temperature, acoustic_top_p)
+             acoustic_top_k, acoustic_temperature, acoustic_top_p, fixed_kv_cache):
+    clip = _patch_clip(clip, temperature, top_p, acoustic_top_k, acoustic_temperature, acoustic_top_p, fixed_kv_cache)
     max_audio_frames = min(MAX_AUDIO_FRAMES, max(1, round(max_duration * AUDIO_FRAMES_PER_SECOND)))
     effective_top_k = C0_VOCAB_SIZE + 1 if top_k == 0 else top_k
     tokens = clip.tokenize(
@@ -197,9 +219,9 @@ class MiniMaxMusic3TextEncodeSamplingCUDA(io.ComfyNode):
 
     @classmethod
     def execute(cls, clip, caption, lyrics, seed, max_duration, cfg_scale, top_k, temperature, top_p,
-                acoustic_top_k=CFG_TOP_K, acoustic_temperature=1.0, acoustic_top_p=1.0):
+                acoustic_top_k=CFG_TOP_K, acoustic_temperature=1.0, acoustic_top_p=1.0, fixed_kv_cache=True):
         return _execute(clip, caption, lyrics, seed, max_duration, cfg_scale, top_k, temperature, top_p,
-                        acoustic_top_k, acoustic_temperature, acoustic_top_p)
+                        acoustic_top_k, acoustic_temperature, acoustic_top_p, fixed_kv_cache)
 
 
 class MiniMaxMusic3AdvancedExtension(ComfyExtension):
